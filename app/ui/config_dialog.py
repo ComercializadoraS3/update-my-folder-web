@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import tkinter as tk
@@ -10,12 +11,15 @@ from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
 
 from ..comparer import format_size
-from ..config import (DEFAULT_EXCLUDE, AppConfig, Profile, config_path, data_dir,
-                      log_dir)
+from ..config import (DEFAULT_EXCLUDE, AppConfig, FtpSettings, Profile,
+                      config_path, data_dir, log_dir)
 from ..rules import RuleSet, compile_rule
 from ..scanner import scan_tree
 from ..version import APP_TITLE, __version__
 from .theme import apply_treeview_style
+
+MODES = {"Carpeta local o de red": "local", "Servidor FTP": "ftp"}
+MODE_LABELS = {v: k for k, v in MODES.items()}
 
 SYNTAX_HELP = (
     "*.cs            todos los archivos con esa extension, a cualquier profundidad\n"
@@ -45,10 +49,11 @@ class ConfigDialog(ctk.CTkToplevel):
 
         self.tabs = ctk.CTkTabview(self)
         self.tabs.grid(row=0, column=0, sticky="nsew", padx=14, pady=(14, 0))
-        for name in ("Perfiles y rutas", "Reglas", "Avanzado"):
+        for name in ("Perfiles y rutas", "FTP", "Reglas", "Avanzado"):
             self.tabs.add(name)
 
         self._build_profiles(self.tabs.tab("Perfiles y rutas"))
+        self._build_ftp(self.tabs.tab("FTP"))
         self._build_rules(self.tabs.tab("Reglas"))
         self._build_advanced(self.tabs.tab("Avanzado"))
 
@@ -89,22 +94,40 @@ class ConfigDialog(ctk.CTkToplevel):
 
         self.source_var = tk.StringVar()
         self.dest_var = tk.StringVar()
-        for row, (label, var, hint) in enumerate((
-                ("Ruta de origen", self.source_var, "De donde se leen los archivos."),
-                ("Ruta de destino", self.dest_var, "A donde se copian. Se crea si no existe."))):
-            ctk.CTkLabel(tab, text=label, anchor="w").grid(
-                row=2 + row * 2, column=0, sticky="w", padx=8, pady=(10, 0))
-            row_frame = ctk.CTkFrame(tab, fg_color="transparent")
-            row_frame.grid(row=2 + row * 2, column=1, sticky="ew", pady=(10, 0))
-            row_frame.grid_columnconfigure(0, weight=1)
-            ctk.CTkEntry(row_frame, textvariable=var, height=34).grid(
-                row=0, column=0, sticky="ew")
-            ctk.CTkButton(row_frame, text="Examinar", width=100,
-                          command=lambda v=var: self.browse(v)).grid(
-                row=0, column=1, padx=(8, 0))
-            ctk.CTkLabel(tab, text=hint, anchor="w",
-                         text_color=("gray45", "gray60")).grid(
-                row=3 + row * 2, column=1, sticky="w", pady=(2, 0))
+
+        ctk.CTkLabel(tab, text="Ruta de origen", anchor="w").grid(
+            row=2, column=0, sticky="w", padx=8, pady=(10, 0))
+        source_row = ctk.CTkFrame(tab, fg_color="transparent")
+        source_row.grid(row=2, column=1, sticky="ew", pady=(10, 0))
+        source_row.grid_columnconfigure(0, weight=1)
+        ctk.CTkEntry(source_row, textvariable=self.source_var, height=34).grid(
+            row=0, column=0, sticky="ew")
+        ctk.CTkButton(source_row, text="Examinar", width=100,
+                      command=lambda: self.browse(self.source_var)).grid(
+            row=0, column=1, padx=(8, 0))
+        ctk.CTkLabel(tab, text="De donde se leen los archivos.", anchor="w",
+                     text_color=("gray45", "gray60")).grid(
+            row=3, column=1, sticky="w", pady=(2, 0))
+
+        ctk.CTkLabel(tab, text="Destino", anchor="w").grid(
+            row=4, column=0, sticky="w", padx=8, pady=(18, 0))
+        self.mode_buttons = ctk.CTkSegmentedButton(
+            tab, values=list(MODES), command=self.on_mode_change)
+        self.mode_buttons.grid(row=4, column=1, sticky="w", pady=(18, 0))
+
+        ctk.CTkLabel(tab, text="Ruta de destino", anchor="w").grid(
+            row=5, column=0, sticky="w", padx=8, pady=(10, 0))
+        dest_row = ctk.CTkFrame(tab, fg_color="transparent")
+        dest_row.grid(row=5, column=1, sticky="ew", pady=(10, 0))
+        dest_row.grid_columnconfigure(0, weight=1)
+        self.dest_entry = ctk.CTkEntry(dest_row, textvariable=self.dest_var, height=34)
+        self.dest_entry.grid(row=0, column=0, sticky="ew")
+        self.dest_browse = ctk.CTkButton(dest_row, text="Examinar", width=100,
+                                         command=lambda: self.browse(self.dest_var))
+        self.dest_browse.grid(row=0, column=1, padx=(8, 0))
+        self.dest_hint = ctk.CTkLabel(tab, text="", anchor="w", justify="left",
+                                      text_color=("gray45", "gray60"))
+        self.dest_hint.grid(row=6, column=1, sticky="w", pady=(2, 0))
 
         ctk.CTkLabel(
             tab, justify="left", anchor="w", text_color=("gray45", "gray60"),
@@ -120,6 +143,18 @@ class ConfigDialog(ctk.CTkToplevel):
         self.profile_menu.set(name)
         self.source_var.set(p.source)
         self.dest_var.set(p.dest)
+        self.mode_buttons.set(MODE_LABELS.get(p.dest_mode, MODE_LABELS["local"]))
+        self.host_var.set(p.ftp.host)
+        self.port_var.set(str(p.ftp.port or 21))
+        self.user_var.set(p.ftp.user)
+        self.password_var.set(p.ftp.password)
+        self.remote_dir_var.set(p.ftp.remote_dir or "/")
+        self.tls_var.set(p.ftp.tls)
+        self.passive_var.set(p.ftp.passive)
+        self.connections_var.set(str(p.ftp.max_connections))
+        self.ftp_timeout_var.set(str(p.ftp.timeout))
+        self._show_test("")
+        self.refresh_mode()
         self.include_box.delete("1.0", "end")
         self.include_box.insert("1.0", "\n".join(p.include))
         self.exclude_box.delete("1.0", "end")
@@ -139,6 +174,8 @@ class ConfigDialog(ctk.CTkToplevel):
         p = self._profile()
         p.source = self.source_var.get().strip()
         p.dest = self.dest_var.get().strip()
+        p.dest_mode = MODES.get(self.mode_buttons.get(), "local")
+        p.ftp = self._ftp_from_widgets()
         p.include = _lines(self.include_box.get("1.0", "end"))
         p.exclude = _lines(self.exclude_box.get("1.0", "end"))
         p.threads = _as_int(self.threads_var.get(), 0, low=0, high=256)
@@ -165,8 +202,11 @@ class ConfigDialog(ctk.CTkToplevel):
     def duplicate_profile(self) -> None:
         self.flush()
         source = self._profile()
-        clone = Profile(**{**source.__dict__,
-                           "name": self.cfg.unique_name(f"{source.name} copia")})
+        # Copia profunda: con una superficial el clon compartiria las listas de
+        # reglas y los datos del FTP con el original, y editar uno cambiaria
+        # el otro sin que se note hasta la siguiente copia.
+        clone = copy.deepcopy(source)
+        clone.name = self.cfg.unique_name(f"{source.name} copia")
         self.cfg.profiles.append(clone)
         self.cfg.active_profile = clone.name
         self.load_profile(clone.name)
@@ -197,6 +237,188 @@ class ConfigDialog(ctk.CTkToplevel):
         chosen = filedialog.askdirectory(initialdir=var.get() or None, parent=self)
         if chosen:
             var.set(os.path.normpath(chosen))
+
+    def on_mode_change(self, _choice: str = "") -> None:
+        self.refresh_mode()
+
+    def refresh_mode(self) -> None:
+        """Deja a la vista cual de los dos destinos manda.
+
+        Los dos siguen guardados en el perfil: cambiar de modo no borra la
+        ruta local ni los datos del servidor, solo elige cual se usa.
+        """
+        ftp = MODES.get(self.mode_buttons.get(), "local") == "ftp"
+        state = "disabled" if ftp else "normal"
+        self.dest_entry.configure(state=state)
+        self.dest_browse.configure(state=state)
+        if ftp:
+            self.dest_hint.configure(
+                text="El destino es el servidor de la pestana FTP; la ruta local "
+                     "queda guardada por si vuelves a este modo.")
+        else:
+            self.dest_hint.configure(text="A donde se copian. Se crea si no existe.")
+        self.ftp_status.configure(
+            text="" if ftp else "Este perfil copia a una carpeta; los datos de "
+                                "abajo quedan guardados pero no se usan.")
+
+    # ----------------------------------------------------------------- ftp
+
+    def _build_ftp(self, tab) -> None:
+        tab.grid_columnconfigure(1, weight=1)
+
+        self.host_var = tk.StringVar()
+        self.port_var = tk.StringVar(value="21")
+        self.user_var = tk.StringVar()
+        self.password_var = tk.StringVar()
+        self.remote_dir_var = tk.StringVar(value="/")
+        self.tls_var = tk.BooleanVar(value=False)
+        self.passive_var = tk.BooleanVar(value=True)
+        self.connections_var = tk.StringVar(value="4")
+        self.ftp_timeout_var = tk.StringVar(value="30")
+
+        row = 0
+
+        def line(label: str, fill, hint: str = "") -> None:
+            """Una fila: etiqueta a la izquierda y sus campos a la derecha.
+
+            Los campos se crean dentro del marco de la fila —`fill(marco)`—
+            para poder poner dos en la misma linea, como el servidor y el
+            puerto: la pestana entera tiene que caber sin barra de
+            desplazamiento en la ventana de 900x680.
+            """
+            nonlocal row
+            ctk.CTkLabel(tab, text=label, anchor="w").grid(
+                row=row, column=0, sticky="w", padx=8, pady=(10, 0))
+            holder = ctk.CTkFrame(tab, fg_color="transparent")
+            holder.grid(row=row, column=1, sticky="w", pady=(10, 0))
+            fill(holder)
+            row += 1
+            if hint:
+                ctk.CTkLabel(tab, text=hint, anchor="w", justify="left",
+                             text_color=("gray45", "gray60")).grid(
+                    row=row, column=1, sticky="w")
+                row += 1
+
+        def entry(parent, variable: tk.StringVar, width: int, column: int = 0,
+                  show: str = "") -> None:
+            box = ctk.CTkEntry(parent, textvariable=variable, width=width, height=32)
+            if show:
+                box.configure(show=show)
+            box.grid(row=0, column=column, padx=(0 if column == 0 else 10, 0))
+
+        def pair(variable, width, label, second, second_width):
+            def fill(parent) -> None:
+                entry(parent, variable, width)
+                ctk.CTkLabel(parent, text=label).grid(row=0, column=1, padx=(16, 0))
+                entry(parent, second, second_width, column=2)
+            return fill
+
+        line("Servidor", pair(self.host_var, 300, "Puerto", self.port_var, 80),
+             "Nombre o IP, sin 'ftp://'. El puerto es 21 salvo que el servidor "
+             "use otro.")
+        line("Usuario", lambda parent: entry(parent, self.user_var, 300))
+        line("Contrasena",
+             lambda parent: entry(parent, self.password_var, 300, show="*"),
+             "Se guarda cifrada con la cuenta de Windows: el archivo de "
+             "configuracion no sirve en otro equipo.")
+        line("Carpeta remota", lambda parent: entry(parent, self.remote_dir_var, 300),
+             "Raiz del destino dentro del servidor. Se crea si no existe.")
+
+        checks = ctk.CTkFrame(tab, fg_color="transparent")
+        checks.grid(row=row, column=1, sticky="w", pady=(12, 0))
+        ctk.CTkCheckBox(checks, text="FTPS explicito (AUTH TLS)",
+                        variable=self.tls_var).grid(row=0, column=0, sticky="w")
+        ctk.CTkCheckBox(checks, text="Modo pasivo",
+                        variable=self.passive_var).grid(row=0, column=1, padx=(24, 0),
+                                                        sticky="w")
+        row += 1
+        ctk.CTkLabel(tab, anchor="w", justify="left", text_color=("gray45", "gray60"),
+                     text="Sin TLS la contrasena y los archivos viajan en claro. "
+                          "El modo pasivo es el que atraviesa cortafuegos y NAT.").grid(
+            row=row, column=1, sticky="w", pady=(2, 0))
+        row += 1
+
+        line("Conexiones",
+             pair(self.connections_var, 80, "Espera (s)", self.ftp_timeout_var, 80),
+             "Conexiones simultaneas: es lo que mas acelera la copia. Si pides mas de "
+             "las que admite el servidor se usan las que haya.\nLa espera es lo que "
+             "se le aguanta al servidor antes de dar una operacion por perdida.")
+
+        actions = ctk.CTkFrame(tab, fg_color="transparent")
+        actions.grid(row=row, column=1, sticky="w", pady=(16, 0))
+        self.test_button = ctk.CTkButton(actions, text="Probar conexion", width=170,
+                                         command=self.test_ftp)
+        self.test_button.grid(row=0, column=0)
+        self.ftp_status = ctk.CTkLabel(actions, text="", anchor="w",
+                                       text_color=("gray45", "gray60"))
+        self.ftp_status.grid(row=0, column=1, padx=(12, 0))
+        row += 1
+
+        self.test_output = ctk.CTkTextbox(tab, height=100, font=("Consolas", 11),
+                                          fg_color=("gray92", "gray14"))
+        self.test_output.grid(row=row, column=0, columnspan=2, sticky="ew",
+                              padx=8, pady=(12, 8))
+        self.test_output.configure(state="disabled")
+        tab.grid_rowconfigure(row, weight=1)
+
+    def _ftp_from_widgets(self) -> FtpSettings:
+        return FtpSettings(
+            host=self.host_var.get().strip(),
+            port=_as_int(self.port_var.get(), 21, low=1, high=65535),
+            user=self.user_var.get().strip(),
+            password=self.password_var.get(),
+            remote_dir=self.remote_dir_var.get().strip() or "/",
+            tls=bool(self.tls_var.get()),
+            passive=bool(self.passive_var.get()),
+            timeout=_as_float(self.ftp_timeout_var.get(), 30.0, low=5.0, high=600.0),
+            max_connections=_as_int(self.connections_var.get(), 4, low=1, high=16),
+        )
+
+    def test_ftp(self) -> None:
+        """Conecta de verdad contra el servidor y cuenta que encontro.
+
+        Va en un hilo aparte porque un servidor que no contesta tarda lo que
+        diga el tiempo de espera, y durante ese rato la ventana tiene que
+        seguir respondiendo.
+        """
+        settings = self._ftp_from_widgets()
+        if not settings.configured:
+            self._show_test("Escribe primero el servidor.")
+            return
+
+        self.test_button.configure(state="disabled", text="Probando...")
+        self.ftp_status.configure(text="")
+        self._show_test(f"Conectando con {settings.describe()} ...")
+        self._test_result: tuple[bool, str] | None = None
+
+        def work():
+            from ..ftp import test_connection
+            try:
+                self._test_result = test_connection(settings)
+            except Exception as exc:                    # noqa: BLE001
+                self._test_result = (False, f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, daemon=True, name="ftp-test").start()
+        self.after(200, self._poll_test)
+
+    def _poll_test(self) -> None:
+        result = getattr(self, "_test_result", None)
+        if result is None:
+            self.after(200, self._poll_test)
+            return
+        ok, detail = result
+        self.test_button.configure(state="normal", text="Probar conexion")
+        self.ftp_status.configure(
+            text="Conexion correcta." if ok else "No se pudo usar el servidor.",
+            text_color=("#1a7f37", "#4ac26b") if ok else ("#a40e26", "#ff7b72"))
+        self._show_test(detail)
+
+    def _show_test(self, text: str) -> None:
+        self.test_output.configure(state="normal")
+        self.test_output.delete("1.0", "end")
+        if text:
+            self.test_output.insert("1.0", text)
+        self.test_output.configure(state="disabled")
 
     # -------------------------------------------------------------------- reglas
 

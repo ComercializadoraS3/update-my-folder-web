@@ -24,6 +24,8 @@ from ..comparer import (Comparison, Status, compare, format_duration,
                         format_size, format_time)
 from ..config import AppConfig, Profile, log_dir
 from ..copier import CopyStats, run_copy
+from ..ftp import run_copy as ftp_copy
+from ..ftp import scanner_for as ftp_scanner
 from ..logging_setup import get as get_logger
 from ..rules import RuleSet
 from ..scanner import scan_both
@@ -197,15 +199,20 @@ class MainWindow(ctk.CTk):
 
         self.source_var = tk.StringVar()
         self.dest_var = tk.StringVar()
+        self.dest_widgets: list = []
         for row, (label, var) in enumerate((("Origen", self.source_var),
                                             ("Destino", self.dest_var))):
             ctk.CTkLabel(frame, text=label, width=70, anchor="w").grid(
                 row=row, column=0, sticky="w", pady=4)
             entry = ctk.CTkEntry(frame, textvariable=var, height=34)
             entry.grid(row=row, column=1, sticky="ew", pady=4)
-            ctk.CTkButton(frame, text="Examinar", width=100,
-                          command=lambda v=var: self.browse(v)).grid(
-                row=row, column=2, padx=(8, 0), pady=4)
+            browse = ctk.CTkButton(frame, text="Examinar", width=100,
+                                   command=lambda v=var: self.browse(v))
+            browse.grid(row=row, column=2, padx=(8, 0), pady=4)
+            if row == 1:
+                # Con destino FTP estos dos no se editan aqui: la casilla pasa
+                # a mostrar el servidor y el destino se cambia en Configuracion.
+                self.dest_widgets = [entry, browse]
         for var in (self.source_var, self.dest_var):
             var.trace_add("write", lambda *_: self.save_paths())
 
@@ -228,11 +235,14 @@ class MainWindow(ctk.CTk):
             ("Eliminar sobrantes en destino", self.mirror_var,
              "Modo espejo: borra del destino lo que ya no existe en el origen."),
         ]
+        self.verify_box = None
         for col, (text, var, tip) in enumerate(boxes):
             box = ctk.CTkCheckBox(frame, text=text, variable=var,
                                   command=self.save_options)
             box.grid(row=0, column=col, padx=(0, 22), sticky="w")
             _Tooltip(box, tip)
+            if var is self.verify_var:
+                self.verify_box = box
         self.mirror_var.trace_add("write", lambda *_: self.refresh_table())
 
     def _build_actions(self) -> None:
@@ -348,7 +358,8 @@ class MainWindow(ctk.CTk):
         self.profile_menu.configure(values=self.cfg.profile_names())
         self.profile_menu.set(p.name)
         self.source_var.set(p.source)
-        self.dest_var.set(p.dest)
+        self.dest_var.set(p.dest_label)
+        self._apply_dest_mode(p)
         self.copy_all_var.set(p.copy_all)
         self.verify_var.set(p.verify_content)
         self.dry_run_var.set(p.dry_run)
@@ -364,11 +375,29 @@ class MainWindow(ctk.CTk):
         self.cfg.save()
         self.load_profile()
 
+    def _apply_dest_mode(self, p: Profile) -> None:
+        """Con destino FTP la casilla de destino solo informa.
+
+        La direccion del servidor se escribe en Configuracion -> FTP, que es
+        donde estan el usuario, la contrasena y el boton de prueba; dejarla
+        editable aqui daria a entender que se puede teclear una URL y que el
+        programa la entenderia.
+        """
+        state = "disabled" if p.is_ftp else "normal"
+        for widget in self.dest_widgets:
+            widget.configure(state=state)
+        if self.verify_box is not None:
+            # Verificar contenido compara los bytes de los dos lados: contra
+            # FTP habria que descargar el archivo entero, que cuesta lo mismo
+            # que volver a subirlo.
+            self.verify_box.configure(state=state)
+
     def save_paths(self) -> None:
         if getattr(self, "_loading", False):
             return
         self.profile.source = self.source_var.get()
-        self.profile.dest = self.dest_var.get()
+        if not self.profile.is_ftp:
+            self.profile.dest = self.dest_var.get()
         self.cfg.save()
 
     def save_options(self) -> None:
@@ -401,23 +430,38 @@ class MainWindow(ctk.CTk):
     def start_analysis(self) -> None:
         if self.busy():
             return
-        src, dst = self.source_var.get().strip(), self.dest_var.get().strip()
-        if not src or not dst:
-            messagebox.showwarning(APP_TITLE, "Configura la ruta de origen y la de destino.")
+        p = self.profile
+        src = self.source_var.get().strip()
+        if not src:
+            messagebox.showwarning(APP_TITLE, "Configura la ruta de origen.")
             return
         if not os.path.isdir(src):
             messagebox.showerror(APP_TITLE, f"La carpeta de origen no existe:\n{src}")
             return
-        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
-            messagebox.showerror(APP_TITLE, "El origen y el destino son la misma carpeta.")
-            return
 
-        p = self.profile
+        if p.is_ftp:
+            if not p.ftp.configured:
+                messagebox.showwarning(
+                    APP_TITLE, "Este perfil copia por FTP pero no tiene servidor.\n"
+                               "Escribelo en Configuracion -> FTP y prueba la conexion.")
+                return
+            dst = p.ftp.describe()
+        else:
+            dst = self.dest_var.get().strip()
+            if not dst:
+                messagebox.showwarning(APP_TITLE, "Configura la ruta de destino.")
+                return
+            if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+                messagebox.showerror(APP_TITLE, "El origen y el destino son la misma carpeta.")
+                return
+
         snapshot = dict(
             src=src, dst=dst,
+            dst_root="" if p.is_ftp else dst,
+            ftp=p.ftp if p.is_ftp else None,
             rules=RuleSet(p.include, p.exclude),
             copy_all=self.copy_all_var.get(),
-            verify=self.verify_var.get(),
+            verify=self.verify_var.get() and not p.is_ftp,
             tolerance=p.mtime_tolerance,
             scan_workers=p.workers_for("scan"),
             workers=p.workers_for("copy"),
@@ -430,21 +474,37 @@ class MainWindow(ctk.CTk):
         post = self.events.put
         post(("status", "Recorriendo carpetas..."))
         src_scan, dst_scan = scan_both(
-            s["src"], s["dst"], s["rules"], self.cancel, s["scan_workers"],
-            on_progress=lambda f, d: post(("scan", f, d)))
+            s["src"], s["dst_root"], s["rules"], self.cancel, s["scan_workers"],
+            on_progress=lambda f, d: post(("scan", f, d)),
+            dst_scan=ftp_scanner(s["ftp"]) if s["ftp"] else None)
         if self.cancel.is_set():
             post(("cancelled", "Analisis cancelado."))
             return
+        if s["ftp"] and dst_scan.errors and not dst_scan.entries:
+            # Una carpeta suelta ilegible se puede tratar como vacia, pero un
+            # servidor que no contesta no: daria el arbol entero por NUEVO y
+            # la copia fallaria despues, archivo por archivo.
+            path, message = dst_scan.errors[0]
+            post(("error", f"No se pudo leer el destino FTP ({path}): {message}", ""))
+            return
+        if dst_scan.errors:
+            post(("warnings", dst_scan.errors[:20], "destino"))
         if src_scan.errors:
-            post(("warnings", src_scan.errors[:20]))
+            post(("warnings", src_scan.errors[:20], "origen"))
 
         post(("status", "Comparando..."))
+        # Un servidor que no conserva la fecha se la pone de la subida: sin
+        # esto cada pasada volveria a dar por modificado todo el arbol.
+        size_only = not dst_scan.mtime_reliable
         result = compare(
-            src_scan, dst_scan, s["src"], s["dst"],
+            src_scan, dst_scan, s["src"], s["dst_root"],
             copy_all=s["copy_all"], tolerance=s["tolerance"],
-            verify_content=s["verify"], workers=s["workers"], cancel=self.cancel,
+            verify_content=s["verify"], size_only=size_only,
+            workers=s["workers"], cancel=self.cancel,
             on_progress=lambda done, total: post(("verify", done, total)))
-        post(("analysis", result, len(src_scan.entries), src_scan.dir_count))
+        note = ("el servidor no conserva la fecha: se compara por tamano"
+                if size_only else "")
+        post(("analysis", result, len(src_scan.entries), src_scan.dir_count, note))
 
     # --------------------------------------------------------------------- copia
 
@@ -471,20 +531,31 @@ class MainWindow(ctk.CTk):
 
         p = self.profile
         self.stats = CopyStats()
-        self.set_running(True, "Copiando...")
+        self.set_running(True, "Copiando..." if not p.is_ftp else "Subiendo...")
         self.launch(self._copy_worker, dict(
             items=list(self.comparison.items),
-            src=self.source_var.get().strip(), dst=self.dest_var.get().strip(),
+            src=self.source_var.get().strip(), dst=p.dest_label,
+            dst_root="" if p.is_ftp else p.dest,
+            ftp=p.ftp if p.is_ftp else None,
             workers=p.workers_for("copy"), dry_run=self.dry_run_var.get(),
             mirror=self.mirror_var.get()))
 
     def _copy_worker(self, s: dict) -> None:
         post = self.events.put
-        report = run_copy(
-            s["items"], s["src"], s["dst"], workers=s["workers"],
-            dry_run=s["dry_run"], mirror_delete=s["mirror"],
-            cancel=self.cancel, stats=self.stats,
-            on_item=lambda item, ok, msg: post(("item", item.rel, ok, msg)))
+
+        def on_item(item, ok, message) -> None:
+            post(("item", item.rel, ok, message))
+
+        if s["ftp"] is not None:
+            report = ftp_copy(
+                s["items"], s["src"], s["ftp"], workers=s["workers"],
+                dry_run=s["dry_run"], mirror_delete=s["mirror"],
+                cancel=self.cancel, stats=self.stats, on_item=on_item)
+        else:
+            report = run_copy(
+                s["items"], s["src"], s["dst_root"], workers=s["workers"],
+                dry_run=s["dry_run"], mirror_delete=s["mirror"],
+                cancel=self.cancel, stats=self.stats, on_item=on_item)
         post(("copy_done", report, s))
 
     # ------------------------------------------------------------------- hilado
@@ -544,7 +615,7 @@ class MainWindow(ctk.CTk):
         elif kind == "cancelled":
             self.set_running(False, payload[0])
         elif kind == "warnings":
-            self._show_warnings(payload[0])
+            self._show_warnings(*payload)
         elif kind == "error":
             self.set_running(False, "Error.")
             detail = payload[1] if len(payload) > 1 and payload[1] else ""
@@ -574,13 +645,15 @@ class MainWindow(ctk.CTk):
 
     # ---------------------------------------------------------------- resultados
 
-    def _on_analysis(self, result: Comparison, scanned: int, dirs: int) -> None:
+    def _on_analysis(self, result: Comparison, scanned: int, dirs: int,
+                     note: str = "") -> None:
         self.comparison = result
         pending = result.pending
         self.set_running(False,
                          f"{scanned:,} archivos revisados en {dirs:,} carpetas  ·  "
                          f"{len(pending):,} por copiar  ·  {result.same_count:,} sin cambios  ·  "
-                         f"{len(result.orphans):,} sobrantes")
+                         f"{len(result.orphans):,} sobrantes"
+                         + (f"  ·  {note}" if note else ""))
         self.copy_button.configure(state="normal" if result.items else "disabled")
         self.progress.set(0)
         self.refresh_table()
@@ -761,11 +834,12 @@ class MainWindow(ctk.CTk):
             APP_TITLE,
             f"{len(errors)} archivo(s) no se pudieron copiar:\n\n{head}{extra}")
 
-    def _show_warnings(self, warnings: list[tuple[str, str]]) -> None:
+    def _show_warnings(self, warnings: list[tuple[str, str]],
+                       side: str = "origen") -> None:
         head = "\n".join(f"- {path}: {msg}" for path, msg in warnings[:10])
         messagebox.showwarning(
             APP_TITLE,
-            f"No se pudieron leer algunas carpetas del origen:\n\n{head}")
+            f"No se pudieron leer algunas carpetas del {side}:\n\n{head}")
 
     def set_running(self, running: bool, message: str) -> None:
         state = "disabled" if running else "normal"
@@ -793,7 +867,12 @@ class MainWindow(ctk.CTk):
         item = self._current_item()
         if item is None:
             return
-        root = self.source_var.get() if side == "source" else self.dest_var.get()
+        if side == "dest" and self.profile.is_ftp:
+            messagebox.showinfo(
+                APP_TITLE, "El destino de este perfil es un servidor FTP: "
+                           "no hay carpeta que abrir en el Explorador.")
+            return
+        root = self.source_var.get() if side == "source" else self.profile.dest
         target = os.path.join(root, item.rel.replace("/", os.sep))
         try:
             if os.path.exists(target):

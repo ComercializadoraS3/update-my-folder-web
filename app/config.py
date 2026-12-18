@@ -8,6 +8,7 @@ no deje la configuracion corrupta.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -113,11 +114,128 @@ DEFAULT_EXCLUDE = [
 ]
 
 
+# ------------------------------------------------------- contrasenas guardadas
+#
+# El archivo de configuracion es texto plano en %APPDATA%, asi que la
+# contrasena del FTP se guarda cifrada con DPAPI: solo la descifra la misma
+# cuenta de Windows en la misma maquina. Copiar el config.json a otro equipo
+# se lleva el resto de los ajustes, pero no la contrasena, que es exactamente
+# lo que se quiere. Fuera de Windows no hay DPAPI y solo queda ofuscarla; se
+# marca con otro prefijo para no fingir que esta protegida.
+
+_DPAPI = "dpapi:"
+_PLAIN = "b64:"
+
+
+def _dpapi(name: str, data: bytes) -> bytes | None:
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    buffer = ctypes.create_string_buffer(data, len(data))
+    source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    out = Blob()
+    func = getattr(crypt32, name)
+    func.restype = wintypes.BOOL
+    if not func(ctypes.byref(source), None, None, None, None, 0, ctypes.byref(out)):
+        return None
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(out.pbData)
+
+
+def protect(secret: str) -> str:
+    """Devuelve la contrasena lista para guardarse en el archivo."""
+    if not secret:
+        return ""
+    raw = secret.encode("utf-8")
+    if os.name == "nt":
+        try:
+            blob = _dpapi("CryptProtectData", raw)
+            if blob:
+                return _DPAPI + base64.b64encode(blob).decode("ascii")
+        except Exception:                               # noqa: BLE001
+            pass
+    return _PLAIN + base64.b64encode(raw).decode("ascii")
+
+
+def unprotect(stored: str) -> str:
+    """Lee lo que dejo `protect`. Devuelve "" si ya no se puede descifrar."""
+    if not stored:
+        return ""
+    try:
+        if stored.startswith(_DPAPI):
+            blob = base64.b64decode(stored[len(_DPAPI):])
+            raw = _dpapi("CryptUnprotectData", blob) if os.name == "nt" else None
+            return raw.decode("utf-8") if raw else ""
+        if stored.startswith(_PLAIN):
+            return base64.b64decode(stored[len(_PLAIN):]).decode("utf-8")
+    except Exception:                                   # noqa: BLE001
+        return ""
+    return stored           # escrita a mano en el archivo, sin cifrar
+
+
+@dataclass
+class FtpSettings:
+    host: str = ""
+    port: int = 21
+    user: str = ""
+    password: str = ""
+    remote_dir: str = "/"
+    tls: bool = False               # FTPS explicito (AUTH TLS)
+    passive: bool = True
+    timeout: float = 30.0
+    # La palanca que mas se nota: cada conexion sube un archivo a la vez, y
+    # contra un servidor con latencia la mayor parte del tiempo se va en
+    # esperar respuestas, no en transmitir. Un hilo que no consigue conectar
+    # espera turno en vez de fallar (ver `_connect` en app.ftp), asi que
+    # pasarse no rompe nada: simplemente no acelera mas.
+    max_connections: int = 8
+    encoding: str = "utf-8"
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.host.strip())
+
+    def describe(self, with_user: bool = True) -> str:
+        scheme = "ftps" if self.tls else "ftp"
+        host = self.host or "(sin servidor)"
+        port = "" if self.port in (0, 21) else f":{self.port}"
+        who = f"{self.user}@" if (with_user and self.user) else ""
+        path = self.remote_dir if self.remote_dir.startswith("/") else "/" + self.remote_dir
+        return f"{scheme}://{who}{host}{port}{path}"
+
+    def to_dict(self) -> dict:
+        raw = asdict(self)
+        raw["password"] = ""            # nunca en claro en el archivo
+        raw["password_enc"] = protect(self.password)
+        return raw
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "FtpSettings":
+        known = {f for f in cls.__dataclass_fields__}
+        settings = cls(**{k: v for k, v in raw.items() if k in known})
+        stored = raw.get("password_enc") or ""
+        if stored:
+            settings.password = unprotect(stored)
+        return settings
+
+
 @dataclass
 class Profile:
     name: str = "Predeterminado"
     source: str = ""
     dest: str = ""
+    # "local" (carpeta o recurso de red) o "ftp". Cada modo guarda su destino
+    # por separado, asi que alternar entre los dos no pierde el otro.
+    dest_mode: str = "local"
+    ftp: FtpSettings = field(default_factory=FtpSettings)
     include: list[str] = field(default_factory=list)
     # Una copia por perfil: la lista es editable y no debe compartirse entre
     # perfiles ni mutar la constante.
@@ -129,8 +247,22 @@ class Profile:
     threads: int = 32            # 0 = automatico
     mtime_tolerance: float = 2.0
 
+    @property
+    def is_ftp(self) -> bool:
+        return self.dest_mode == "ftp"
+
+    @property
+    def dest_label(self) -> str:
+        """Como se nombra el destino en la ventana, los avisos y el registro."""
+        return self.ftp.describe() if self.is_ftp else self.dest
+
     def workers_for(self, kind: str) -> int:
         """Hilos a usar para 'scan' o 'copy'. `threads` > 0 fuerza el valor."""
+        if self.is_ftp:
+            # Contra FTP el limite no lo pone la maquina sino el servidor: un
+            # hilo por conexion permitida y ni uno mas. Por eso el valor manual
+            # de hilos, pensado para disco y SMB, no manda aqui.
+            return max(1, self.ftp.max_connections)
         if self.threads > 0:
             return self.threads
         return auto_workers(kind, self.source, self.dest)
@@ -142,7 +274,16 @@ class Profile:
     @classmethod
     def from_dict(cls, raw: dict) -> "Profile":
         known = {f for f in cls.__dataclass_fields__}
-        return cls(**{k: v for k, v in raw.items() if k in known})
+        profile = cls(**{k: v for k, v in raw.items() if k in known and k != "ftp"})
+        profile.ftp = FtpSettings.from_dict(raw.get("ftp") or {})
+        if profile.dest_mode not in ("local", "ftp"):
+            profile.dest_mode = "local"
+        return profile
+
+    def to_dict(self) -> dict:
+        raw = asdict(self)
+        raw["ftp"] = self.ftp.to_dict()
+        return raw
 
 
 @dataclass
@@ -210,7 +351,7 @@ class AppConfig:
         path = path or config_path()
         payload = {
             "version": 1,
-            "profiles": [asdict(p) for p in self.profiles],
+            "profiles": [p.to_dict() for p in self.profiles],
             "active_profile": self.active_profile,
             "update_url": self.update_url,
             "auto_check_updates": self.auto_check_updates,

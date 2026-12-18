@@ -1,8 +1,9 @@
 # Update My Folder
 
 Sincronizador incremental de carpetas para Windows. Copia solo lo que cambió
-entre un origen y un destino, con reglas de inclusión y omisión configurables,
-y se actualiza solo desde GitHub Releases.
+entre un origen y un destino —una carpeta, un recurso de red o un servidor
+FTP—, con reglas de inclusión y omisión configurables, y se actualiza solo
+desde GitHub Releases.
 
 ---
 
@@ -24,8 +25,8 @@ No hace falta tener Python instalado.
 
 ### Uso
 
-1. **Configuración** → escribe la ruta de origen y la de destino. Quedan
-   guardadas; no hay que volver a ponerlas nunca.
+1. **Configuración** → escribe la ruta de origen y elige el destino: una
+   carpeta o un servidor FTP. Queda guardado; no hay que volver a ponerlo nunca.
 2. **Analizar** → recorre ambos árboles y muestra qué cambió.
 3. Revisa la lista y destilda lo que no quieras (clic en la primera columna,
    o barra espaciadora sobre las filas seleccionadas).
@@ -47,6 +48,72 @@ Nada se escribe en el destino hasta que confirmas.
 Cada perfil guarda sus propias rutas, reglas y opciones. Sirven para tener
 "Producción", "Pruebas", etc. en la misma instalación, cambiando con el
 desplegable de arriba.
+
+### Destino por FTP
+
+Cada perfil copia a una carpeta o a un servidor FTP. El modo se elige en
+**Configuración → Perfiles y rutas → Destino**, y los datos del servidor están
+en la pestaña **FTP**: servidor, puerto, usuario, contraseña, carpeta remota,
+FTPS y modo pasivo. Los dos destinos se guardan a la vez, así que cambiar de
+modo y volver no pierde lo que había escrito.
+
+El botón **Probar conexión** no se limita a abrir el socket: entra con esas
+credenciales, lista la carpeta y ensaya una copia completa con un archivo
+diminuto —lo escribe con el mismo nombre temporal que usaría de verdad, lo
+renombra y lo borra—, además de decir qué sabe hacer el servidor. Conviene
+usarlo antes de la primera copia: lo que falle ahí, fallaría luego en cada
+archivo.
+
+**Apunta a una carpeta compartida, no a la raíz.** En un NAS, `/` suele ser de
+solo lectura y solo se puede escribir dentro de los recursos compartidos
+(`/Public`, `/Web`…). La prueba de conexión lo dice cuando es el caso.
+
+Lo demás funciona igual que con una carpeta: las mismas reglas, el mismo
+análisis, la misma lista para destildar, simulación y modo espejo. Al
+reemplazar un archivo que ya existía, se sube a un temporal y se renombra al
+terminar, así que un corte a mitad deja el que ya estaba, entero, en vez de
+medio archivo.
+
+| | Carpeta | FTP |
+|---|---|---|
+| Hilos | según disco o red | uno por conexión simultánea permitida |
+| Verificar contenido | sí | no: habría que descargar el archivo entero |
+| Comparación | tamaño y fecha | tamaño y fecha, o solo tamaño (ver abajo) |
+
+**La fecha depende del servidor.** Al terminar cada subida se le pone al
+archivo la fecha del original con la orden `MFMT`. Un servidor que no la
+soporte le deja la hora de la subida, y entonces la fecha ya no sirve para
+comparar. El programa lo detecta y pasa a comparar **solo por tamaño**: evita
+volver a subir el árbol entero en cada pasada, a cambio de no distinguir un
+cambio que deje el archivo del mismo tamaño. La prueba de conexión lo avisa, y
+para esos casos está **Copiar todo**.
+
+**Conexiones simultáneas.** Es lo que más acelera la copia: cada conexión sube
+un archivo a la vez, y contra un servidor con latencia la mayor parte del
+tiempo se va esperando respuestas, no transmitiendo. Vienen 8 de fábrica y ese
+valor manda sobre el número de hilos de **Avanzado**, que es para disco y SMB.
+
+Pedir más de las que el servidor admite no rompe nada: el que no consigue
+conectar espera a que otro termine, y el programa deja de pedir más de las que
+vio funcionar. Subirlo es la primera palanca que hay que tocar si va lento.
+
+**Qué cuesta cada archivo.** Medido con un servidor FTP real y contando las
+idas y vueltas, que es lo que manda cuando hay latencia:
+
+| | Órdenes por archivo |
+|---|---|
+| Archivo nuevo | 3 (`PASV`, `STOR`, `MFMT`) |
+| Archivo que ya existía | 5 (las anteriores más `RNFR`/`RNTO`) |
+
+Un archivo nuevo va directo a su nombre: el temporal está para que un corte no
+se lleve por delante la versión buena que ya había en el destino, y si el
+archivo no estaba no hay nada que proteger. Si se corta a mitad queda más
+corto que el original y la siguiente pasada lo repite.
+
+**La contraseña** se guarda cifrada con tu cuenta de Windows (DPAPI): el
+`config.json` copiado a otro equipo se lleva el resto de los ajustes, pero no
+la contraseña. Y sin **FTPS** marcado, FTP viaja en claro, contraseña
+incluida; márcalo si el servidor lo admite.
 
 ### Reglas de inclusión y omisión
 
@@ -199,7 +266,7 @@ python -m unittest discover -s tests        # pruebas
 |---|---|
 | App (modo depuración) | Ejecuta con `--debug`. Los puntos de interrupción funcionan también dentro de los hilos trabajadores. |
 | App (normal) | Como lo ve el usuario. |
-| Pruebas: todas | Las 63, con detalle. |
+| Pruebas: todas | Las 163, con detalle. |
 | Pruebas: archivo abierto | Solo el archivo que tengas al frente. |
 | Empaquetar | Depurar el propio script de publicación. |
 
@@ -254,10 +321,11 @@ app/rules.py            motor de reglas: glob -> regex, compilado una vez
 app/scanner.py          recorrido paralelo con os.scandir
 app/comparer.py         clasificación NUEVO / MODIFICADO / IGUAL / SOBRANTE
 app/copier.py           copia multihilo con temporal + os.replace
+app/ftp.py              destino FTP: recorrido, subida y prueba de conexión
 app/updater.py          consulta, descarga, verificación e instalación
 app/ui/                 CustomTkinter; no lo importa ninguna capa del motor
 build/                  spec de PyInstaller, lanzador y script de publicación
-tests/                  54 pruebas, sin dependencias externas
+tests/                  163 pruebas, sin dependencias externas
 ```
 
 El motor no conoce la interfaz. Se comunica por una `queue.Queue` que la
@@ -293,3 +361,15 @@ hilo principal. Por eso la ventana no se congela durante una copia larga.
    un archivo a medio escribir.
 7. **Reintentos con espera creciente** ante fallos transitorios de SMB, y
    `copystat` para conservar la fecha (de ella depende la siguiente pasada).
+8. **Conexiones FTP en préstamo.** Una conexión FTP lleva una sola conversación
+   a la vez, así que cada hilo pide una para el archivo que le toca y la
+   devuelve al terminar. Con una fija por hilo, el que no conseguía abrir la
+   suya se quedaba con su archivo en la mano mientras los demás trabajaban.
+   Viven toda la corrida: no se paga un inicio de sesión por archivo.
+9. **Lo que el servidor conteste, se recuerda.** `TYPE I` es estado de la
+   sesión y se manda una vez, no antes de cada archivo como hace `storbinary`.
+   Si el servidor no renombra sobre un archivo existente, se aprende en el
+   primero y el resto borra antes de renombrar en vez de repetir el intento
+   fallido. Y cada carpeta remota se crea una sola vez, con todos sus niveles
+   anotados: crear `/a/b/c` no debe volver a crear `/a` y `/a/b` en la
+   siguiente. Entre las tres, la copia pasó de 6,3 a 3,2 órdenes por archivo.

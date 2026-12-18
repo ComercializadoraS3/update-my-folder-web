@@ -50,6 +50,10 @@ class ScanResult:
     entries: dict[str, Entry] = field(default_factory=dict)
     dir_count: int = 0
     errors: list[tuple[str, str]] = field(default_factory=list)
+    # False cuando la fecha de los archivos no se pudo obtener de forma fiable.
+    # Solo ocurre contra servidores FTP antiguos, sin MLSD o sin MFMT; quien
+    # compara lo mira para no dar por modificado todo el arbol en cada pasada.
+    mtime_reliable: bool = True
 
     @property
     def total_bytes(self) -> int:
@@ -58,6 +62,42 @@ class ScanResult:
 
 def to_os_path(root: str, rel: str) -> str:
     return os.path.join(root, rel.replace("/", os.sep)) if rel else root
+
+
+def join_rel(reldir: str, name: str) -> str:
+    return f"{reldir}/{name}" if reldir else name
+
+
+def dir_state(rel: str, rules: RuleSet | None,
+              dir_included: bool) -> tuple[bool, bool]:
+    """Que hacer con una carpeta: (se desciende, sus archivos ya entran).
+
+    Vive aqui y no dentro del recorrido porque el recorrido por FTP
+    (`app.ftp`) aplica las mismas reglas sobre un listado remoto: si cada
+    lado las interpretara por su cuenta, un perfil filtraria distinto segun
+    el modo de destino.
+    """
+    if rules is None:
+        return True, True
+    if rules.dir_excluded(rel):
+        return False, False
+    return True, dir_included or rules.dir_included(rel)
+
+
+def file_allowed(rel: str, name: str, rules: RuleSet | None,
+                 dir_included: bool) -> bool:
+    """Si un archivo entra en el arbol. Ver `dir_state`."""
+    if TMP_NAME.search(name):
+        # Temporal de una copia en curso o abandonada: no es parte del arbol
+        # y no debe salir como sobrante.
+        return False
+    if rules is None:
+        return True
+    if rules.file_excluded(rel, name):
+        return False
+    if rules.has_includes and not dir_included:
+        return rules.file_include_match(rel, name)
+    return True
 
 
 def _list_dir(root: str, reldir: str, rules: RuleSet | None, dir_included: bool):
@@ -72,25 +112,14 @@ def _list_dir(root: str, reldir: str, rules: RuleSet | None, dir_included: bool)
                     # (junctions), que en Windows son la via habitual a los
                     # ciclos infinitos de recorrido.
                     if de.is_dir(follow_symlinks=False):
-                        rel = f"{reldir}/{de.name}" if reldir else de.name
-                        if rules is not None:
-                            if rules.dir_excluded(rel):
-                                continue
-                            subdirs.append((rel, dir_included or rules.dir_included(rel)))
-                        else:
-                            subdirs.append((rel, True))
+                        rel = join_rel(reldir, de.name)
+                        descend, included = dir_state(rel, rules, dir_included)
+                        if descend:
+                            subdirs.append((rel, included))
                     elif de.is_file(follow_symlinks=False):
-                        if TMP_NAME.search(de.name):
-                            # Temporal de una copia en curso o abandonada: no
-                            # es parte del arbol y no debe salir como sobrante.
+                        rel = join_rel(reldir, de.name)
+                        if not file_allowed(rel, de.name, rules, dir_included):
                             continue
-                        rel = f"{reldir}/{de.name}" if reldir else de.name
-                        if rules is not None:
-                            if rules.file_excluded(rel, de.name):
-                                continue
-                            if rules.has_includes and not dir_included:
-                                if not rules.file_include_match(rel, de.name):
-                                    continue
                         st = de.stat()      # gratis en Windows: ya venia en el listado
                         files.append(Entry(rel, st.st_size, st.st_mtime))
                 except OSError:
@@ -159,11 +188,16 @@ def scan_both(
     cancel: threading.Event,
     workers: int,
     on_progress=None,
+    dst_scan=None,
 ) -> tuple[ScanResult, ScanResult]:
     """Recorre origen y destino a la vez.
 
     Solaparlos importa mucho cuando uno de los dos esta en red: el tiempo
     total pasa a ser el del lado mas lento en vez de la suma de ambos.
+
+    `dst_scan(rules, cancel, workers, on_progress)` sustituye el recorrido del
+    destino. Es el punto por donde entra el destino FTP sin que este modulo
+    sepa nada de FTP ni la ventana tenga que orquestar dos recorridos.
     """
     counts = {"src": (0, 0), "dst": (0, 0)}
     lock = threading.Lock()
@@ -184,6 +218,8 @@ def scan_both(
 
     def scan_one(job):
         which, root, missing_ok = job
+        if which == "dst" and dst_scan is not None:
+            return dst_scan(rules, cancel, half, report(which))
         return scan_tree(root, rules, cancel, half, report(which), missing_ok)
 
     done: dict[str, ScanResult] = {}

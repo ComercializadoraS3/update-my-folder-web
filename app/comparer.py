@@ -85,6 +85,7 @@ def compare(
     copy_all: bool = False,
     tolerance: float = 2.0,
     verify_content: bool = False,
+    size_only: bool = False,
     workers: int = 16,
     cancel: threading.Event | None = None,
     on_progress=None,
@@ -95,6 +96,12 @@ def compare(
     fechas separadas por mas de `tolerance` segundos. La tolerancia existe
     porque FAT32 redondea a 2 s y algunos protocolos de red desplazan la
     marca de tiempo un poco.
+
+    `size_only` ignora la fecha y se queda solo con el tamano. Es para los
+    destinos que no saben conservar la fecha del origen (un servidor FTP sin
+    MFMT le pone la de subida): ahi la fecha siempre difiere y sin esto cada
+    pasada volveria a copiar el arbol entero. A cambio, un cambio que no
+    altere el tamano pasa desapercibido; para eso queda "Copiar todo".
     """
     cancel = cancel or threading.Event()
     items: list[Item] = []
@@ -114,7 +121,7 @@ def compare(
         if s.size != d.size:
             items.append(Item(rel, Status.MODIFIED, s.size, s.mtime, d.size, d.mtime))
             continue
-        if abs(s.mtime - d.mtime) <= tolerance:
+        if size_only or abs(s.mtime - d.mtime) <= tolerance:
             same += 1
             continue
         item = Item(rel, Status.MODIFIED, s.size, s.mtime, d.size, d.mtime)
@@ -160,10 +167,11 @@ def compare(
     items.sort(key=lambda i: (i.status is Status.ORPHAN, i.rel.lower()))
     result = Comparison(items, same_count=same, checked=len(src.entries))
     log.debug("comparacion: %d nuevos, %d modificados, %d iguales, %d sobrantes "
-              "(copy_all=%s verify=%s tol=%.1fs)",
+              "(copy_all=%s verify=%s tol=%.1fs size_only=%s)",
               sum(1 for i in items if i.status is Status.NEW),
               sum(1 for i in items if i.status is Status.MODIFIED),
-              same, len(result.orphans), copy_all, verify_content, tolerance)
+              same, len(result.orphans), copy_all, verify_content, tolerance,
+              size_only)
     return result
 
 
